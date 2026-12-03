@@ -87,9 +87,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Series are pinned: an empty crdb-series lets testserver pick
+        # "latest" from the docs release data, which can lag the binaries
+        # release catalog by a series.
         include:
-          - name: latest
-            crdb-series: ""
+          - name: v26.4
+            crdb-series: "26.4"
+          - name: v26.2
+            crdb-series: "26.2"
           - name: v25.4
             crdb-series: "25.4"
           - name: v24.3
