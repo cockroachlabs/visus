@@ -25,7 +25,7 @@ maxresults: 1
 labels: []
 metrics:
   - name : max_age_seconds
-    kind : counter
+    kind : gauge
     help : max age of protected timestamps, in seconds.
 query: 
    SELECT greatest(0,EXTRACT(epoch FROM max_age)) as max_age_seconds
