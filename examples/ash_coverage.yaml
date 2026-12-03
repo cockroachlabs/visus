@@ -1,0 +1,47 @@
+# Copyright 2026 The Cockroach Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Privileges: none beyond what "visus init" grants (VIEWACTIVITY).
+# Works on v26.2+ (on v26.2, SET CLUSTER SETTING obs.ash.enabled = true first)
+# and doesn't need --allow-unsafe-internals.
+
+# Checks whether the ASH collections see a full minute. The cluster view keeps
+# only each node's newest obs.ash.response_limit samples, so an
+# oldest_sample_age_seconds below 60 means that node's window is truncated and
+# its active sessions are undercounted. Ages use clock_timestamp(); see
+# ash_wait_events.yaml.
+name: ash_coverage
+enabled: true
+scope: cluster
+frequency: 300
+maxresults: 1000
+labels: [node]
+metrics:
+  - name: samples
+    kind: gauge
+    help: ASH samples the cluster view returned for this node.
+  - name: oldest_sample_age_seconds
+    kind: gauge
+    help: age of the oldest sample returned for this node; below 60 means the 60s window is truncated.
+query:
+  SELECT
+    node_id::STRING AS node,
+    count(*)::FLOAT8 AS samples,
+    extract(epoch FROM clock_timestamp() - min(sample_time))::FLOAT8 AS oldest_sample_age_seconds
+  FROM information_schema.crdb_cluster_active_session_history
+  GROUP BY 1
+  ORDER BY 1
+  LIMIT $1;

@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/field-eng-powertools/semver"
 	"github.com/cockroachlabs/visus/internal/collector"
 	"github.com/cockroachlabs/visus/internal/database"
 	"github.com/cockroachlabs/visus/internal/testutil"
@@ -56,6 +57,8 @@ type exampleCase struct {
 	// requireData requires at least one non-NULL metric sample. When false,
 	// the query only needs to run without a SQL or column-count error.
 	requireData bool
+	// minVersion skips the case on older clusters, e.g. "v26.2.0".
+	minVersion string
 }
 
 // exampleCases lists every examples/*.yaml file that is actually a
@@ -92,12 +95,34 @@ var exampleCases = []exampleCase{
 	{file: "sqlefficiency.yaml", setup: setupNodeStatementStats, requireData: true},
 	{file: "cluster_sqlactivity.yaml", setupPermission: grantViewSystemTable,
 		setup: setupPersistedStatementStats, requireData: true},
+	{file: "stmt_top_time.yaml", setupPermission: grantViewSystemTable,
+		setup: setupPersistedStatementStats, requireData: true, minVersion: "v26.2.0"},
+	{file: "stmt_top_time_supported.yaml", setup: setupSupportedStatementStats,
+		requireData: true, minVersion: "v26.4.0"},
+	{file: "stmt_read_efficiency.yaml", setupPermission: grantViewSystemTable,
+		setup: setupPersistedStatementStats, requireData: true, minVersion: "v26.2.0"},
+	{file: "stmt_plans.yaml", setupPermission: grantViewSystemTable,
+		setup: setupPlanChange, requireData: true, minVersion: "v26.2.0"},
+	{file: "stmt_new_fingerprints.yaml", setupPermission: grantViewSystemTable,
+		setup: setupPersistedStatementStats, requireData: true, minVersion: "v26.4.0"},
+	{file: "stmt_new_fingerprints_v26_2.yaml", setupPermission: grantViewSystemTable,
+		setup: setupPersistedStatementStats, requireData: true, minVersion: "v26.2.0"},
+	{file: "ash_wait_events.yaml", setup: setupActiveSession, requireData: true,
+		minVersion: "v26.2.0"},
+	{file: "ash_top_statements.yaml", setup: setupActiveSession, requireData: true,
+		minVersion: "v26.2.0"},
+	{file: "ash_coverage.yaml", setup: setupActiveSession, requireData: true,
+		minVersion: "v26.2.0"},
 }
 
 // statsFlushOnce lowers sql.stats.flush.interval once per run, since
 // cluster_sqlactivity.yaml needs the persisted stats table (default flush:
 // 10 minutes), unlike sqlactivity.yaml/sqlefficiency.yaml's in-memory stats.
 var statsFlushOnce sync.Once
+
+// ashEnabledOnce turns on active session history, which is off by default
+// before v26.3.
+var ashEnabledOnce sync.Once
 
 // contentionResolutionOnce lowers sql.contention.event_store.resolution_interval
 // (default 30s) once per run so setupContention's events resolve quickly.
@@ -124,6 +149,10 @@ func runExampleCase(t *testing.T, tc exampleCase) {
 	r.NoError(err)
 	coll, err := unmarshal(data)
 	r.NoError(err)
+
+	if tc.minVersion != "" {
+		skipBelowVersion(ctx, t, tc.minVersion)
+	}
 
 	user := newVisusRole(ctx, t)
 	admin, dbName := testutil.NewDatabase(ctx, t)
@@ -158,6 +187,23 @@ func examplesDir(t *testing.T) string {
 	_, file, _, ok := runtime.Caller(0)
 	require.True(t, ok, "runtime.Caller failed")
 	return filepath.Join(filepath.Dir(file), "..", "..", "..", "examples")
+}
+
+// skipBelowVersion skips the test if the shared cluster is older than
+// minVersion.
+func skipBelowVersion(ctx context.Context, t *testing.T, minVersion string) {
+	t.Helper()
+	r := require.New(t)
+	conn, err := pgx.Connect(ctx, testutil.PGURL().String())
+	r.NoError(err)
+	defer conn.Close(ctx)
+	var raw string
+	r.NoError(conn.QueryRow(ctx, "SELECT version()").Scan(&raw))
+	version, err := semver.ParseCockroachVersion(raw)
+	r.NoError(err)
+	if !version.MinVersion(semver.MustSemver(minVersion)) {
+		t.Skipf("cluster %s is older than %s", version, minVersion)
+	}
 }
 
 // userDBURL returns the shared cluster's connection URL for the given SQL
@@ -421,22 +467,36 @@ func setupNodeStatementStats(ctx context.Context, t *testing.T, admin, ro databa
 // setupPersistedStatementStats waits for a query to reach the persisted
 // system.statement_statistics table, which cluster_sqlactivity.yaml needs
 // for its max(aggregated_ts) subquery.
-//
-// The wait is for a non-internal fingerprint in the newest aggregation
-// bucket, which is what the collection selects on. Waiting for the table's
-// row count to grow instead lets a flush batch of internal statements
-// satisfy the poll while the test's own statement is still pending, leaving
-// the collection with nothing to report.
 func setupPersistedStatementStats(
 	ctx context.Context, t *testing.T, admin, ro database.Connection,
 ) {
 	t.Helper()
+	persistStatement(ctx, t, admin, ro, "system.statement_statistics")
+}
+
+// setupSupportedStatementStats is setupPersistedStatementStats for roles
+// without VIEWSYSTEMTABLE, polling the supported view instead.
+func setupSupportedStatementStats(
+	ctx context.Context, t *testing.T, admin, ro database.Connection,
+) {
+	t.Helper()
+	persistStatement(ctx, t, admin, ro, "information_schema.crdb_statement_statistics")
+}
+
+// persistStatement runs a query and polls statsTable until it's flushed.
+//
+// The wait is for a non-internal fingerprint in the newest aggregation
+// bucket, which is what the collections select on. Waiting for the table's
+// row count to grow instead lets a flush batch of internal statements
+// satisfy the poll while the test's own statement is still pending, leaving
+// the collection with nothing to report.
+func persistStatement(
+	ctx context.Context, t *testing.T, admin, ro database.Connection, statsTable string,
+) {
+	t.Helper()
 	r := require.New(t)
 
-	statsFlushOnce.Do(func() {
-		_, err := admin.Exec(ctx, "SET CLUSTER SETTING sql.stats.flush.interval = '2s'")
-		r.NoError(err)
-	})
+	lowerStatsFlushInterval(ctx, t, admin)
 
 	_, err := admin.Exec(ctx, "CREATE TABLE p (id INT PRIMARY KEY, v STRING)")
 	r.NoError(err)
@@ -448,10 +508,75 @@ func setupPersistedStatementStats(
 	r.True(pollUntil(20*time.Second, 500*time.Millisecond, func() bool {
 		var n int
 		err := ro.QueryRow(ctx,
-			"SELECT count(*) FROM system.statement_statistics "+
+			"SELECT count(*) FROM "+statsTable+" "+
 				"WHERE app_name NOT LIKE '$ internal-%' "+
-				"AND aggregated_ts = (SELECT max(aggregated_ts) FROM system.statement_statistics)").
+				"AND aggregated_ts = (SELECT max(aggregated_ts) FROM "+statsTable+")").
 			Scan(&n)
 		return err == nil && n > 0
 	}), "expected a non-internal fingerprint in the newest persisted aggregation bucket")
+}
+
+// lowerStatsFlushInterval shortens sql.stats.flush.interval once per run.
+func lowerStatsFlushInterval(ctx context.Context, t *testing.T, admin database.Connection) {
+	t.Helper()
+	statsFlushOnce.Do(func() {
+		_, err := admin.Exec(ctx, "SET CLUSTER SETTING sql.stats.flush.interval = '2s'")
+		require.NoError(t, err)
+	})
+}
+
+// setupPlanChange runs the same statement before and after adding an index,
+// so its fingerprint has two plans in the persisted statistics, which
+// stmt_plans.yaml requires.
+func setupPlanChange(ctx context.Context, t *testing.T, admin, ro database.Connection) {
+	t.Helper()
+	r := require.New(t)
+
+	lowerStatsFlushInterval(ctx, t, admin)
+
+	_, err := admin.Exec(ctx, "CREATE TABLE pc (id INT PRIMARY KEY, v INT)")
+	r.NoError(err)
+	_, err = admin.Exec(ctx, "INSERT INTO pc SELECT i, i % 10 FROM generate_series(1, 100) AS i")
+	r.NoError(err)
+	_, err = admin.Exec(ctx, "SELECT id FROM pc WHERE v = 5")
+	r.NoError(err)
+	_, err = admin.Exec(ctx, "CREATE INDEX ON pc (v)")
+	r.NoError(err)
+	_, err = admin.Exec(ctx, "SELECT id FROM pc WHERE v = 5")
+	r.NoError(err)
+
+	r.True(pollUntil(20*time.Second, 500*time.Millisecond, func() bool {
+		var n int
+		err := ro.QueryRow(ctx,
+			"SELECT count(*) FROM (SELECT fingerprint_id FROM system.statement_statistics "+
+				"WHERE aggregated_ts >= date_trunc('hour', now()) - INTERVAL '1 hour' "+
+				"AND app_name NOT LIKE '$%' "+
+				"GROUP BY fingerprint_id, app_name HAVING count(DISTINCT plan_hash) > 1)").Scan(&n)
+		return err == nil && n > 0
+	}), "expected a fingerprint with two persisted plans")
+}
+
+// setupActiveSession keeps a statement running until active session history
+// has sampled it, which the ash_*.yaml collections read.
+func setupActiveSession(ctx context.Context, t *testing.T, admin, ro database.Connection) {
+	t.Helper()
+	r := require.New(t)
+
+	ashEnabledOnce.Do(func() {
+		_, err := admin.Exec(ctx, "SET CLUSTER SETTING obs.ash.enabled = true")
+		r.NoError(err)
+	})
+
+	go func() {
+		_, _ = admin.Exec(ctx, "SELECT pg_sleep(5)")
+	}()
+
+	r.True(pollUntil(5*time.Second, 200*time.Millisecond, func() bool {
+		var n int
+		err := ro.QueryRow(ctx,
+			"SELECT count(*) FROM information_schema.crdb_cluster_active_session_history "+
+				"WHERE workload_type = 'STATEMENT' AND sample_time > now() - INTERVAL '10 seconds' "+
+				"AND coalesce(app_name, '') NOT LIKE '$%'").Scan(&n)
+		return err == nil && n > 0
+	}), "expected an active session history sample for the test statement")
 }
