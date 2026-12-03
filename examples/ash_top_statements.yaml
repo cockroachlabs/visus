@@ -1,0 +1,47 @@
+# Copyright 2026 The Cockroach Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Privileges: none beyond what "visus init" grants (VIEWACTIVITY).
+# Works on v26.2+ (on v26.2, SET CLUSTER SETTING obs.ash.enabled = true first)
+# and doesn't need --allow-unsafe-internals.
+
+# Average active sessions over the last minute per statement fingerprint and
+# wait event type. The fingerprint label matches the stmt_* collections, so
+# they can be joined for the query text. See ash_wait_events.yaml for why the
+# window uses clock_timestamp() and for the per-node sample cap.
+name: ash_top_statements
+enabled: true
+scope: cluster
+frequency: 60
+maxresults: 50
+labels: [fingerprint, application, event_type]
+metrics:
+  - name: active_sessions
+    kind: gauge
+    help: average active sessions for this fingerprint over the last 60s.
+query:
+  SELECT
+    coalesce(workload_id, '') AS fingerprint,
+    coalesce(app_name, '') AS application,
+    coalesce(work_event_type, '') AS event_type,
+    count(*)::FLOAT8 / 60 AS active_sessions
+  FROM information_schema.crdb_cluster_active_session_history
+  WHERE workload_type = 'STATEMENT'
+    AND sample_time > clock_timestamp() - INTERVAL '60 seconds'
+    AND coalesce(app_name, '') NOT LIKE '$%' AND coalesce(app_name, '') != 'visus'
+  GROUP BY 1, 2, 3
+  ORDER BY active_sessions DESC
+  LIMIT $1;

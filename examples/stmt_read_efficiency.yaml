@@ -1,0 +1,79 @@
+# Copyright 2026 The Cockroach Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Privileges: beyond what "visus init" grants, reading system.statement_statistics
+# and system.statements needs
+#   GRANT SYSTEM VIEWSYSTEMTABLE TO visus;
+# Requires --allow-unsafe-internals on v25.4+. Works on v26.2+.
+
+# Statements that read far more rows from KV than they return, usually a
+# missing index or a filter applied after the scan. Ranked by total rows read,
+# so a cheap statement that runs very often still shows up. Same window as
+# stmt_top_time.yaml.
+name: stmt_read_efficiency
+enabled: true
+scope: cluster
+frequency: 300
+maxresults: 25
+labels: [fingerprint, application, database, summary]
+metrics:
+  - name: exec_count
+    kind: gauge
+    help: executions in the last 1-2 hours.
+  - name: rows_read_total
+    kind: gauge
+    help: rows read from KV in the window.
+  - name: rows_returned_total
+    kind: gauge
+    help: rows returned (or affected) in the window.
+  - name: read_amplification
+    kind: gauge
+    help: rows read per row returned (1 = perfectly selective).
+  - name: full_scan
+    kind: gauge
+    help: 1 if any execution in the window used a full table or index scan.
+query:
+  WITH stats AS (
+    SELECT s.*,
+      coalesce(st.summary, s.metadata->>'querySummary', '') AS q_summary,
+      coalesce(st.db, s.metadata->>'db', '') AS q_db
+    FROM system.statement_statistics AS s
+    LEFT JOIN system.statements AS st ON st.fingerprint_id = s.fingerprint_id
+    WHERE s.aggregated_ts >= date_trunc('hour', now()) - INTERVAL '1 hour'
+      AND s.app_name NOT LIKE '$%' AND s.app_name != 'visus'
+  ),
+  s AS (
+    SELECT
+      encode(fingerprint_id, 'hex') AS fingerprint,
+      app_name AS application,
+      q_db AS database,
+      left(q_summary, 120) AS summary,
+      sum((statistics->'statistics'->>'cnt')::FLOAT8) AS exec_count,
+      sum((statistics->'statistics'->'rowsRead'->>'mean')::FLOAT8
+          * (statistics->'statistics'->>'cnt')::FLOAT8) AS rows_read_total,
+      sum((statistics->'statistics'->'numRows'->>'mean')::FLOAT8
+          * (statistics->'statistics'->>'cnt')::FLOAT8) AS rows_returned_total,
+      max(IF((metadata->>'fullScan')::BOOL, 1, 0))::FLOAT8 AS full_scan
+    FROM stats
+    GROUP BY 1, 2, 3, 4
+  )
+  SELECT fingerprint, application, database, summary,
+         exec_count, rows_read_total, rows_returned_total,
+         rows_read_total / greatest(rows_returned_total, 1) AS read_amplification,
+         full_scan
+  FROM s
+  ORDER BY rows_read_total DESC
+  LIMIT $1;
